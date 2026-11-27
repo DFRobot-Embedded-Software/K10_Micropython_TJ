@@ -349,6 +349,8 @@ static void mp_machine_i2s_init_helper(machine_i2s_obj_t *self, mp_arg_val_t *ar
     self->non_blocking_mode_queue = NULL;
     self->non_blocking_mode_task = NULL;
     self->io_mode = BLOCKING;
+    // 新对象的其余字段没有被清零。这里必须标记通道有效，
+    // 否则随后的 deinit() 会跳过释放，I2S 控制器一直被占用。
     self->is_deinit = false;
 
     if (mode == MICROPY_PY_MACHINE_I2S_CONSTANT_TX) {
@@ -410,6 +412,10 @@ static machine_i2s_obj_t *mp_machine_i2s_make_new_instance(mp_int_t i2s_id) {
         self = mp_obj_malloc_with_finaliser(machine_i2s_obj_t, &machine_i2s_type);
         MP_STATE_PORT(machine_i2s_obj)[i2s_id] = self;
         self->i2s_id = i2s_id;
+        self->i2s_chan_handle = NULL;
+        self->non_blocking_mode_task = NULL;
+        self->non_blocking_mode_queue = NULL;
+        self->is_deinit = true;
     } else {
         self = MP_STATE_PORT(machine_i2s_obj)[i2s_id];
         machine_i2s_deinit(self);
@@ -437,6 +443,17 @@ static void mp_machine_i2s_deinit(machine_i2s_obj_t *self) {
             self->non_blocking_mode_queue = NULL;
         }
         self->is_deinit = true;
+    }
+}
+
+void machine_i2s_release_all(void) {
+    for (i2s_port_t port = 0; port < I2S_NUM_AUTO; port++) {
+        machine_i2s_obj_t *self = MP_STATE_PORT(machine_i2s_obj)[port];
+        if (self == NULL) {
+            continue;
+        }
+        self->is_deinit = false;
+        mp_machine_i2s_deinit(self);
     }
 }
 

@@ -45,7 +45,9 @@ if (DEFINED LV_CONF_DIR)
     target_include_directories(usermod_lvgl INTERFACE ${LV_CONF_DIR})
 endif()
 
-file(WRITE ${LV_MP} "")
+if(NOT EXISTS ${LV_MP})
+    file(WRITE ${LV_MP} "")
+endif()
 
 target_link_libraries(usermod_lvgl INTERFACE lvgl_interface)
 

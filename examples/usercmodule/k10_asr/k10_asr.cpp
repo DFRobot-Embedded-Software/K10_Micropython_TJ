@@ -323,9 +323,23 @@ void detect_Task(void *arg)
     vTaskDelete(NULL);
 }
 
+extern "C" void machine_i2s_release_all(void);
+
 extern "C" __attribute__((weak)) void init_asr(int time, int flag) {
     wake_time = time;
     wake_flag = flag;
+    // 麦克风对象初始化时会暂时占用 I2S0。先释放，再创建全双工通道。
+    machine_i2s_release_all();
+    if (rx_handle) {
+        i2s_channel_disable(rx_handle);
+        i2s_del_channel(rx_handle);
+        rx_handle = NULL;
+    }
+    if (tx_handle) {
+        i2s_channel_disable(tx_handle);
+        i2s_del_channel(tx_handle);
+        tx_handle = NULL;
+    }
     // I2S 配置
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
     ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, &tx_handle, &rx_handle));

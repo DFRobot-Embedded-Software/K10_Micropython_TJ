@@ -22,9 +22,98 @@
  #include "py/binary.h"
  
  #include "esp_system.h"
+ #include "esp_heap_caps.h"
  #include "spi_flash_mmap.h"
  #include "esp_camera.h"
  #include "esp_log.h"
+
+#define CAM_SRC_W 480
+#define CAM_SRC_H 320
+#define CAM_DST_W 240
+#define CAM_DST_H 320
+#define CAM_CROP_X ((CAM_SRC_W - CAM_DST_W) / 2)
+
+static uint8_t *cam_view;
+static bool cam_diag_logged;
+
+static uint32_t camera_hash_region(const uint8_t *src, size_t x, size_t y,
+                                   size_t width, size_t height, size_t stride) {
+    uint32_t hash = 2166136261u;
+    for (size_t row = 0; row < height; row++) {
+        const uint8_t *p = src + (y + row) * stride + x;
+        for (size_t col = 0; col < width; col++) {
+            hash = (hash ^ p[col]) * 16777619u;
+        }
+    }
+    return hash;
+}
+
+static void camera_log_frame_diagnostics(const camera_fb_t *fb) {
+    if (cam_diag_logged) {
+        return;
+    }
+    cam_diag_logged = true;
+
+    sensor_t *sensor = esp_camera_sensor_get();
+    ESP_LOGI(TAG, "FRAME-DIAG fb=%ux%u len=%u format=%d buf=%p",
+             (unsigned)fb->width, (unsigned)fb->height, (unsigned)fb->len,
+             (int)fb->format, fb->buf);
+    if (sensor != NULL) {
+        ESP_LOGI(TAG,
+                 "FRAME-DIAG sensor pid=0x%04x ver=0x%02x addr=0x%02x "
+                 "framesize=%d pixformat=%d xclk=%d",
+                 sensor->id.PID, sensor->id.VER, sensor->slv_addr,
+                 (int)sensor->status.framesize, (int)sensor->pixformat,
+                 sensor->xclk_freq_hz);
+    }
+
+    if (fb->width == CAM_SRC_W && fb->height == CAM_SRC_H &&
+        fb->len >= CAM_SRC_W * CAM_SRC_H * 2) {
+        const size_t stride = CAM_SRC_W * 2;
+        const size_t strip_bytes = (CAM_SRC_W / 4) * 2;
+        const size_t band_rows = CAM_SRC_H / 4;
+        ESP_LOGI(TAG, "FRAME-DIAG vertical=%08lx,%08lx,%08lx,%08lx",
+                 (unsigned long)camera_hash_region(fb->buf, 0 * strip_bytes, 0,
+                                                  strip_bytes, CAM_SRC_H, stride),
+                 (unsigned long)camera_hash_region(fb->buf, 1 * strip_bytes, 0,
+                                                  strip_bytes, CAM_SRC_H, stride),
+                 (unsigned long)camera_hash_region(fb->buf, 2 * strip_bytes, 0,
+                                                  strip_bytes, CAM_SRC_H, stride),
+                 (unsigned long)camera_hash_region(fb->buf, 3 * strip_bytes, 0,
+                                                  strip_bytes, CAM_SRC_H, stride));
+        ESP_LOGI(TAG, "FRAME-DIAG horizontal=%08lx,%08lx,%08lx,%08lx",
+                 (unsigned long)camera_hash_region(fb->buf, 0, 0 * band_rows,
+                                                  stride, band_rows, stride),
+                 (unsigned long)camera_hash_region(fb->buf, 0, 1 * band_rows,
+                                                  stride, band_rows, stride),
+                 (unsigned long)camera_hash_region(fb->buf, 0, 2 * band_rows,
+                                                  stride, band_rows, stride),
+                 (unsigned long)camera_hash_region(fb->buf, 0, 3 * band_rows,
+                                                  stride, band_rows, stride));
+    }
+}
+
+// 屏幕是 240x320。QVGA 的 320x240 按这个宽度逐行画，同一行会被拆开，看起来又重复又有横条。
+// 从 480x320 每行中间连续拷出 240 像素。
+static mp_obj_t camera_crop_view(const uint8_t *src) {
+    const size_t n = CAM_DST_W * CAM_DST_H * 2;
+    if (cam_view == NULL) {
+        cam_view = heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (cam_view == NULL) {
+            cam_view = heap_caps_malloc(n, MALLOC_CAP_8BIT);
+        }
+        if (cam_view == NULL) {
+            return mp_const_false;
+        }
+    }
+    const size_t src_stride = CAM_SRC_W * 2;
+    const size_t dst_stride = CAM_DST_W * 2;
+    const size_t xoff = CAM_CROP_X * 2;
+    for (int y = 0; y < CAM_DST_H; y++) {
+        memcpy(cam_view + y * dst_stride, src + y * src_stride + xoff, dst_stride);
+    }
+    return mp_obj_new_memoryview('B', n, cam_view);
+}
  
  #define STATIC static
  
@@ -66,7 +155,7 @@
      //{ MP_QSTR_d0,              MP_ARG_KW_ONLY  | MP_ARG_OBJ,   {.u_obj = MP_OBJ_NULL} },
      static const mp_arg_t allowed_args[] = {
          { MP_QSTR_format,          MP_ARG_KW_ONLY  | MP_ARG_INT,   {.u_int = PIXFORMAT_RGB565} },
-         { MP_QSTR_framesize,       MP_ARG_KW_ONLY  | MP_ARG_INT,   {.u_int = FRAMESIZE_QVGA} },
+         { MP_QSTR_framesize,       MP_ARG_KW_ONLY  | MP_ARG_INT,   {.u_int = FRAMESIZE_HVGA} },
          { MP_QSTR_quality,         MP_ARG_KW_ONLY  | MP_ARG_INT,   {.u_int = 12} },
          { MP_QSTR_d0,              MP_ARG_KW_ONLY  | MP_ARG_INT,   {.u_int = CAM_PIN_D0} },
          { MP_QSTR_d1,              MP_ARG_KW_ONLY  | MP_ARG_INT,   {.u_int = CAM_PIN_D1} },
@@ -133,9 +222,14 @@
          (xclk_freq != XCLK_FREQ_20MHz)) {
          mp_raise_ValueError(MP_ERROR_TEXT("xclk frequency is not valid"));
      }
-     esp_err_t err = esp_camera_deinit();
+    esp_err_t err = esp_camera_deinit();
 
-     // configuring camera
+    // The board I2C controller already owns GPIO47/48. Installing the camera
+    // SCCB on the second controller with the same pins makes every later I2C
+    // transaction time out and stalls the preview task.
+    memset(&camera->config, 0, sizeof(camera->config));
+
+    // configuring camera
      camera->config.pin_d0 = args[ARG_d0].u_int;
      camera->config.pin_d1 = args[ARG_d1].u_int;
      camera->config.pin_d2 = args[ARG_d2].u_int;
@@ -149,9 +243,10 @@
      camera->config.pin_pclk = args[ARG_PCLK].u_int;
      camera->config.pin_pwdn = args[ARG_PWDN].u_int;
      camera->config.pin_reset = args[ARG_RESET].u_int;
-     camera->config.pin_xclk = args[ARG_XCLK].u_int;
-     camera->config.pin_sscb_sda = args[ARG_SIOD].u_int;
-     camera->config.pin_sscb_scl = args[ARG_SIOC].u_int;
+    camera->config.pin_xclk = args[ARG_XCLK].u_int;
+    camera->config.pin_sscb_sda = -1;
+    camera->config.pin_sscb_scl = -1;
+    camera->config.sccb_i2c_port = 0;
      camera->config.pixel_format = args[ARG_format].u_int;   //YUV422,GRAYSCALE,RGB565,JPEG
      camera->config.jpeg_quality = args[ARG_quality].u_int;  //0-63 lower number means higher quality
  
@@ -171,6 +266,7 @@
          mp_raise_msg(&mp_type_OSError, MP_ERROR_TEXT("Camera Init Failed"));
          return false;
      }
+     cam_diag_logged = false;
  
      return true;
  }
@@ -211,8 +307,14 @@
          ESP_LOGE(TAG, "Camera Capture Failed");
          return mp_const_false;
      }
+    camera_log_frame_diagnostics(fb);
  
-     mp_obj_t image = mp_obj_new_bytes(fb->buf, fb->len);
+     mp_obj_t image;
+     if (fb->width == CAM_SRC_W && fb->height == CAM_SRC_H && fb->len >= CAM_SRC_W * CAM_SRC_H * 2) {
+         image = camera_crop_view(fb->buf);
+     } else {
+         image = mp_obj_new_bytes(fb->buf, fb->len);
+     }
  
      //return the frame buffer back to the driver for reuse
      esp_camera_fb_return(fb);

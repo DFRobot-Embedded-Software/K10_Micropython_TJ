@@ -129,16 +129,12 @@ menuconfig:
 
 
 
-# Running the build with ECHO_SUBMODULES set will trigger py/mkrules.cmake to
-# print out the value of the GIT_SUBMODULES variable, prefixed with
-# "GIT_SUBMODULES", and then abort. This extracts out that line from the idf.py
-# output and passes the list of submodules to py/mkrules.mk which does the
-# `git submodule init` on each.
-# @cp -r $(SDCARD_PATH) $(SRC_MODULES)
+# Fetch MicroPython libs and the IDF components pinned for this board
+# (esp-sr 2.0.0, esp32-camera 2.0.15, esp-dl, esp-code-scanner).
+# Requires a shell that has already sourced esp-idf/export.sh before make.
+IDF_PATH ?= $(abspath $(GREAT_GRANDPARENT_DIR)/esp-idf)
 submodules:
-	@GIT_SUBMODULES=$$(idf.py $(IDFPY_FLAGS) -B $(BUILD)/submodules -D ECHO_SUBMODULES=1 build 2>&1 | \
-	                  grep '^GIT_SUBMODULES=' | cut -d= -f2); \
-	$(MAKE) -f ../../py/mkrules.mk GIT_SUBMODULES="$${GIT_SUBMODULES}" submodules
+	bash k10_idf/setup_components.sh "$(IDF_PATH)"
 
 # 复制文件规则
 copy_modules:

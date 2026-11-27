@@ -11,6 +11,7 @@
 #include "freertos/queue.h"
 #include "ai_data.h"
 #include "esp_camera.h"
+#include "esp_heap_caps.h"
 
 
 int register_face_flag = 0;
@@ -102,6 +103,7 @@ static mp_obj_t mp_camera_start(void) {
     }
     
     camera_config_t config;
+    memset(&config, 0, sizeof(config));
     config.ledc_channel = LEDC_CHANNEL_0;
     config.ledc_timer = LEDC_TIMER_0;
     config.pin_d0 = CAMERA_PIN_D0;
@@ -116,8 +118,10 @@ static mp_obj_t mp_camera_start(void) {
     config.pin_pclk = CAMERA_PIN_PCLK;
     config.pin_vsync = CAMERA_PIN_VSYNC;
     config.pin_href = CAMERA_PIN_HREF;
-    config.pin_sscb_sda = CAMERA_PIN_SIOD;
-    config.pin_sscb_scl = CAMERA_PIN_SIOC;
+    // 板载 I2C0 已经占用 GPIO47/48。这里再安装另一个控制器会让后续访问超时。
+    config.pin_sscb_sda = -1;
+    config.pin_sscb_scl = -1;
+    config.sccb_i2c_port = 0;
     config.pin_pwdn = CAMERA_PIN_PWDN;
     config.pin_reset = CAMERA_PIN_RESET;
     config.xclk_freq_hz = XCLK_FREQ_HZ;//XCLK_FREQ_HZ
@@ -232,28 +236,61 @@ static mp_obj_t mp_move_detect(void) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(mp_move_detect_obj, mp_move_detect);
 
+static uint8_t *ai_screen_frame;
+
+// 单独摄像头按传感器行方向直接显示，方向是正确的。
+// QVGA 仍是 320x240，这里保持同一轴向并缩放到 240x320，不再旋转。
+static void ai_qvga_to_portrait(const uint8_t *src, uint8_t *dst) {
+    const uint16_t *s = (const uint16_t *)src;
+    uint16_t *d = (uint16_t *)dst;
+    for (int y = 0; y < 320; y++) {
+        const uint16_t *row = s + (y * 240 / 320) * 320;
+        uint16_t *dst_row = d + y * 240;
+        for (int x = 0; x < 240; x++) {
+            dst_row[x] = row[x * 320 / 240];
+        }
+    }
+}
+
+static void ai_hvga_center_crop(const uint8_t *src, uint8_t *dst) {
+    const size_t src_stride = 480 * 2;
+    const size_t dst_stride = 240 * 2;
+    const size_t xoff = 120 * 2;
+    for (int y = 0; y < 320; y++) {
+        memcpy(dst + y * dst_stride, src + y * src_stride + xoff, dst_stride);
+    }
+}
+
+static mp_obj_t ai_frame_for_screen(const camera_fb_t *frame) {
+    const size_t n = 240 * 320 * 2;
+    bool convertible = (frame->width == 320 && frame->height == 240 && frame->len >= 320 * 240 * 2) ||
+                       (frame->width == 480 && frame->height == 320 && frame->len >= 480 * 320 * 2);
+    if (!convertible) {
+        return mp_obj_new_bytes(frame->buf, frame->len);
+    }
+    if (ai_screen_frame == NULL) {
+        ai_screen_frame = heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (ai_screen_frame == NULL) {
+            return mp_const_none;
+        }
+    }
+    if (frame->width == 480) {
+        ai_hvga_center_crop(frame->buf, ai_screen_frame);
+    } else {
+        ai_qvga_to_portrait(frame->buf, ai_screen_frame);
+    }
+    return mp_obj_new_bytes(ai_screen_frame, n);
+}
+
 static mp_obj_t mp_camera_capture(void) {
     camera_fb_t *frame = NULL;
-    if (init_ai_flag == 0) {
-        if (xQueueReceive(camera_queue, &frame, pdMS_TO_TICKS(10))) { // 短超时，避免阻塞Python主循环
-            if (frame) {
-                mp_obj_t image = mp_obj_new_bytes(frame->buf, frame->len);
-                esp_camera_fb_return(frame); // 释放帧缓冲区
-                if (image != mp_const_none) {
-                    return image;
-                }
-                // 如果创建bytes对象失败，返回None
-            }
-        }
-    }else{
-        if (xQueueReceive(camera_output_queue, &frame, pdMS_TO_TICKS(10))) { // 短超时，避免阻塞Python主循环
-            if (frame) {
-                mp_obj_t image = mp_obj_new_bytes(frame->buf, frame->len);
-                esp_camera_fb_return(frame); // 释放帧缓冲区
-                if (image != mp_const_none) {
-                    return image;
-                }
-                // 如果创建bytes对象失败，返回None
+    QueueHandle_t queue = (init_ai_flag == 0) ? camera_queue : camera_output_queue;
+    if (queue != NULL && xQueueReceive(queue, &frame, pdMS_TO_TICKS(10))) {
+        if (frame) {
+            mp_obj_t image = ai_frame_for_screen(frame);
+            esp_camera_fb_return(frame);
+            if (image != mp_const_none) {
+                return image;
             }
         }
     }

@@ -110,7 +110,7 @@ def _k10_rgb565_to_bmp24(path, rgb565_data, swap=True):
     frame = bytearray(rgb565_data)
     if swap:
         try:
-            lv.draw_sw_rgb565_swap(frame, len(frame))
+            lv.draw_sw_rgb565_swap(frame, len(frame) // 2)
         except Exception:
             pass
 
@@ -608,6 +608,8 @@ class AHT20(object):
         self._addr = self.AHT20_DEF_I2C_ADDR
         self._value_buffer = bytearray(1)
         self._i2c = k10_i2c
+        self._measurement_crc_en = True
+        self._measurement_recv_len = self.CMD_MEASUREMENT_DATA_CRC_LEN
         self.reset()
         #self.init()
     def init(self):
@@ -692,32 +694,24 @@ class AHT20(object):
     def _read_data(self, cmd, len):
       return self._read_bytes(cmd, len)
     
-    def _start_measurement_ready(self, crc_en = False):
-      '''!
-        @brief   Start measurement and determine if it's completed.
-        @param crc_en Whether to enable check during measurement
-        @n     True  If the measurement is completed, call a related function such as get* to obtain the measured data.
-        @n     False If the measurement failed, the obtained data is the data of last measurement or the initial value 0 if the related function such as get* is called at this time.
-        @return  Whether the measurement is done
-        @retval True  If the measurement is completed, call a related function such as get* to obtain the measured data.
-        @retval False If the measurement failed, the obtained data is the data of last measurement or the initial value 0 if the related function such as get* is called at this time.
-      '''
-      recv_len = self.CMD_MEASUREMENT_DATA_LEN
+    def start_measurement(self, crc_en=True):
       if self._ready() == False:
-        print("Not cailibration.")
         return False
+      self._measurement_crc_en = crc_en
+      self._measurement_recv_len = self.CMD_MEASUREMENT_DATA_LEN
       if crc_en:
-        recv_len = self.CMD_MEASUREMENT_DATA_CRC_LEN
+        self._measurement_recv_len = self.CMD_MEASUREMENT_DATA_CRC_LEN
       self._write_command_args(self.CMD_MEASUREMENT, self.CMD_MEASUREMENT_PARAMS_1ST, self.CMD_MEASUREMENT_PARAMS_2ND)
-      time.sleep(self.CMD_MEASUREMENT_TIME)
-      #l_data = self._read_data(0x00, recv_len)
-      l_data = self._i2c.readfrom(self._addr, recv_len)
-      #print(l_data)
+      return True
+
+    def finish_measurement(self):
+      l_data = self._i2c.readfrom(self._addr, self._measurement_recv_len)
+      return self._parse_measurement_data(l_data, self._measurement_crc_en)
+
+    def _parse_measurement_data(self, l_data, crc_en):
       if l_data[0] & 0x80:
-        print("AHT20 is busy!")
         return False
       if crc_en and self._check_crc8(l_data[6], l_data[:6]) == False:
-        print("crc8 check failed.")
         return False
       temp = l_data[1]
       temp <<= 8
@@ -735,6 +729,12 @@ class AHT20(object):
       temp = (temp & 0xFFFFF) * 200.0
       self._temperature = temp / 0x100000 - 50
       return True
+
+    def _start_measurement_ready(self, crc_en=False):
+      if not self.start_measurement(crc_en):
+        return False
+      time.sleep(self.CMD_MEASUREMENT_TIME)
+      return self.finish_measurement()
     
     def temperature(self):
         return round(self._temperature, 2)
@@ -743,7 +743,7 @@ class AHT20(object):
         return round(self._humidity, 2)
     
     def measure(self):
-        self._start_measurement_ready(crc_en = True)
+        return self._start_measurement_ready(crc_en = True)
 
 class aht20(object):
     def __init__(self):
@@ -753,9 +753,18 @@ class aht20(object):
 
     def measure(self):
         try:
-            self._aht20.measure()
+            return self._aht20.measure()
         except Exception as e:
-            pass
+            return False
+
+    def start_measurement(self):
+        return self._aht20.start_measurement(crc_en=True)
+
+    def finish_measurement(self):
+        return self._aht20.finish_measurement()
+
+    def measurement_time_ms(self):
+        return int(self._aht20.CMD_MEASUREMENT_TIME * 1000)
     def read(self):
         return self._aht20.temperature(), self._aht20.humidity()
     
@@ -1609,7 +1618,7 @@ class Camera(object):
         time.sleep(0.1)
         temp = self._i2c.readfrom_mem(0x20, 0x02, 1)
         self._i2c.writeto(0x20,bytearray([0x02, (temp[0] | 0x02)]))
-        self.cam.init(0)
+        self.cam.init(0, framesize=self.cam.FRAME_HVGA)
 
     def camera_capture(self):
         return self.cam.capture()
@@ -2005,15 +2014,12 @@ class Screen(object):
         lv.draw_image(self.layer,self.desc, area)
         lv.screen_load(self.screen)
 
-    def show_camera_img(self, buf, swap=True):
+    def show_camera_img(self, buf, swap=True, copy=True):
         try:
             if buf is None or buf is False:
                 return
             if len(buf) != _K10_FRAME_BYTES:
                 return
-
-            if not hasattr(self, 'display_buf'):
-                self.display_buf = bytearray(_K10_FRAME_BYTES)
 
             buflen = _K10_FRAME_BYTES
 
@@ -2029,21 +2035,30 @@ class Screen(object):
                 except:
                     pass
 
-            if isinstance(buf, (bytes, bytearray, memoryview)):
-                self.display_buf[:buflen] = buf
+            if copy:
+                if not hasattr(self, 'display_buf'):
+                    self.display_buf = bytearray(_K10_FRAME_BYTES)
+                if isinstance(buf, (bytes, bytearray, memoryview)):
+                    self.display_buf[:buflen] = buf
+                else:
+                    b = bytes(buf)
+                    if len(b) != buflen:
+                        return
+                    self.display_buf[:buflen] = b
+                frame_buf = self.display_buf
             else:
-                b = bytes(buf)
-                if len(b) != buflen:
-                    return
-                self.display_buf[:buflen] = b
+                # camera_capture返回指向C层裁剪缓冲区的可写memoryview。
+                # 保留引用并直接交给LVGL，避免每帧复制153600字节。
+                self._camera_frame = buf
+                frame_buf = self._camera_frame
 
             if swap:
                 try:
-                    lv.draw_sw_rgb565_swap(self.display_buf, buflen)
+                    lv.draw_sw_rgb565_swap(frame_buf, buflen // 2)
                 except:
                     pass
 
-            self.img_dsc.data = self.display_buf
+            self.img_dsc.data = frame_buf
             self.img.set_src(self.img_dsc)
             try:
                 lv.screen_load(self.screen)
@@ -2129,7 +2144,7 @@ class Screen(object):
         except TypeError:
             return
         self._capture_fail_count = 0
-        self.show_camera_img(buf)
+        self.show_camera_img(buf, copy=False)
 
     def show_camera(self,camera):
         # 停掉已有的定时器，避免重复
@@ -2484,22 +2499,57 @@ k10的内置定时器类
 '''
 class _k10_timer(object):
     def __init__(self, temp = None, acc = None):
-        self._timer = Timer(3)
-        self._timer.init(period=50, mode=Timer.PERIODIC, callback=self.timer_callback)
         self._temp = temp
         self._num = 0
+        self._scheduled = False
+        self._temp_measure_pending = False
+        self._temp_measure_started_ms = 0
+        self._timer = Timer(3)
+        self._timer.init(period=50, mode=Timer.PERIODIC, callback=self.timer_callback)
+
     def timer_callback(self, _):
-        #50ms读取一次IO扩展芯片的状态
-        self._num += 1
-        dfrobot_global_extio_timer_handler(_)
-        #100ms执行另外一个任务
-        if self._num % 2 == 0:
-            pass
-        #1s执行另外的任务
-        if self._num % 20 == 0:
-            if isinstance(self._temp, aht20):
-                self._temp.measure()
-            self._num = 0
+        # 硬件定时器回调中不能执行I2C、分配对象或sleep。
+        # 投递到MicroPython软调度器，并用标志避免上一轮未结束时重入。
+        if self._scheduled:
+            return
+        self._scheduled = True
+        try:
+            schedule(self._scheduled_callback, None)
+        except Exception:
+            self._scheduled = False
+
+    def _scheduled_callback(self, _):
+        try:
+            try:
+                dfrobot_global_extio_timer_handler(None)
+            except OSError:
+                # I2C短暂超时时保留上一轮IO值，下个周期重试。
+                pass
+
+            if isinstance(self._temp, aht20) and self._temp_measure_pending:
+                elapsed = time.ticks_diff(
+                    time.ticks_ms(), self._temp_measure_started_ms
+                )
+                if elapsed >= self._temp.measurement_time_ms():
+                    try:
+                        self._temp.finish_measurement()
+                    except OSError:
+                        pass
+                    finally:
+                        self._temp_measure_pending = False
+
+            self._num += 1
+            if self._num >= 20:
+                self._num = 0
+                if isinstance(self._temp, aht20) and not self._temp_measure_pending:
+                    try:
+                        if self._temp.start_measurement():
+                            self._temp_measure_started_ms = time.ticks_ms()
+                            self._temp_measure_pending = True
+                    except OSError:
+                        self._temp_measure_pending = False
+        finally:
+            self._scheduled = False
 
 temp_humi = aht20()
 _k10_measure_timer =_k10_timer(temp = temp_humi)
